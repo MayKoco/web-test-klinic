@@ -1338,7 +1338,8 @@ function TreatmentDialog({ card, context, products, symptoms, token, results, bu
     return totals;
   }, { service: 0, procedure: 0, goodsBeforeVat: 0, vat: 0 });
   const addOnPayload: AddedTreatmentItem[] = selectedAddOns.map(product => {
-    const outcome = addOnOutcomes[product.id];
+    const outcome = product.type === "COURSE" && addOnOutcomes[product.id]?.status !== "USED"
+      ? undefined : addOnOutcomes[product.id];
     return {
       itemId: product.id,
       quantity: addOns[product.id],
@@ -1540,7 +1541,27 @@ function TreatmentDialog({ card, context, products, symptoms, token, results, bu
           <section><label>ตำแหน่งที่รักษา *</label><div className="area-tabs"><button type="button" className={activeAreaType === "FACE" ? "active" : ""} onClick={() => setActiveAreaType("FACE")}>ใบหน้า</button><button type="button" className={activeAreaType === "MOUTH" ? "active" : ""} onClick={() => setActiveAreaType("MOUTH")}>ช่องปาก / ฟัน</button><button type="button" className={activeAreaType === "BODY" ? "active" : ""} onClick={() => setActiveAreaType("BODY")}>ร่างกาย</button></div><div className={`area-part-selector ${activeAreaType === "FACE" ? "with-face" : ""}`}>{activeAreaType === "FACE" && <div className="face-outline" aria-hidden="true"><span className="forehead">หน้าผาก</span><span className="nose">จมูก</span><span className="mouth">ปาก</span><span className="chin">คาง</span></div>}<div className="area-part-grid">{areaOptions.map(option => <button type="button" key={`${activeAreaType}:${option.part}`} className={isAreaSelected(activeAreaType, option.part) ? "selected" : ""} onClick={() => toggleArea(option)}>{isAreaSelected(activeAreaType, option.part) ? "✓ " : "+ "}{option.partName}</button>)}</div></div><div className="area-detail-list"><div className="area-detail-heading"><b>รายละเอียดรายตำแหน่ง</b><small>ระบุอาการ สิ่งที่ตรวจพบ หรือการรักษาของแต่ละส่วน</small></div>{areas.length ? areas.map(area => <article key={`${area.type}:${area.part}`}><header><span>{area.partName}</span><small>{area.type === "FACE" ? "ใบหน้า" : area.type === "MOUTH" ? "ช่องปาก / ฟัน" : "ร่างกาย"}</small><button type="button" onClick={() => removeArea(area)}>ลบ</button></header><textarea value={area.detail} onChange={event => setAreaDetail(area, event.target.value)} required placeholder={`${area.partName}: รายละเอียดการรักษาหรืออาการ`} /></article>) : <div className="treatment-empty compact">เลือกส่วนที่รักษาจากรายการด้านบน</div>}</div><input type="hidden" name="treatmentAreas" value={JSON.stringify(areas)} /></section>
           <section className="medication-panel"><div className="subsection-heading"><div><h3>ยาและเวชภัณฑ์ตามรายการรักษา</h3><p>ระบบตัด Lot แบบ FEFO ตามจำนวนใช้จริงเมื่อบันทึกการรักษา</p></div></div>{!formulaProducts.length ? <div className="treatment-empty compact">ไม่มีสินค้าในสูตรบริการ</div> : <div className="medication-table"><header><span>ชื่อรายการ</span><span>แนะนำ</span><span>ใช้จริง</span><span>หน่วย</span></header>{formulaProducts.map(product => { const formulaKey = `${product.sourceAppointmentItemId}:${product.catalogItemId}`; return <div key={formulaKey}><span><b>{product.name}</b><small>จาก {product.source}</small></span><span>{product.recommendedQuantity}</span><span className="qty-control"><button type="button" onClick={() => setFormulaQuantities(value => ({ ...value, [formulaKey]: Math.max(0, (value[formulaKey] ?? product.recommendedQuantity) - 1) }))}>−</button><b>{formulaQuantities[formulaKey] ?? product.recommendedQuantity}</b><button type="button" onClick={() => setFormulaQuantities(value => ({ ...value, [formulaKey]: (value[formulaKey] ?? product.recommendedQuantity) + 1 }))}>+</button></span><span>{product.unit || "ชิ้น"}</span></div>; })}</div>}</section>
           <section className="medication-panel add-on-panel"><div className="subsection-heading"><div><h3>รายการเพิ่มเติม (Add-on)</h3><p>ยืนยันสินค้าและบริการที่ใช้จริงก่อนบันทึก คอร์สที่ซื้อเพิ่มจะออกสิทธิ์หลังชำระเงิน</p></div>{selectedAddOns.length > 0 && <span className="addon-payment-state">รอชำระ {money(addOnTotal)}</span>}</div><div className="addon-search"><span>⌕</span><input value={addOnQuery} onChange={event => setAddOnQuery(event.target.value)} placeholder="ค้นหาสินค้า บริการ คอร์ส หรือรหัส…" /></div>{addOnQuery.trim() && <div className="addon-results">{matchingProducts.length ? matchingProducts.map(product => { const hasStockSnapshot = product.productDetail?.currentStock !== undefined; const outOfStock = product.type === "PRODUCT" && hasStockSnapshot && product.productDetail!.currentStock! <= 0; return <button key={product.id} type="button" disabled={outOfStock} onClick={() => { setAddOns(value => ({ ...value, [product.id]: (value[product.id] ?? 0) + 1 })); setAddOnQuery(""); }}><span><b>{product.name}</b><small>{product.type === "PRODUCT" ? `สินค้า · ${product.code}${hasStockSnapshot ? ` · stock ${product.productDetail?.currentStock} ${product.productDetail?.unit || "ชิ้น"}` : product.productDetail?.unit ? ` · ${product.productDetail.unit}` : ""}` : product.type === "SERVICE" ? `บริการ · ${product.code}${product.serviceDetail?.durationMinutes ? ` · ${product.serviceDetail.durationMinutes} นาที` : ""}` : `คอร์ส · ${product.code}${product.courseDetail?.sessionCount ? ` · ${product.courseDetail.sessionCount} ครั้ง` : ""}`}</small></span><strong>{money(Number(product.finalPrice))}</strong><em>{outOfStock ? "สินค้าหมด" : "+ เพิ่ม"}</em></button>; }) : <p>ไม่พบรายการที่ค้นหา</p>}</div>}{selectedAddOns.length > 0 ? <div className="addon-cart"><header><span>รายการ</span><span>จำนวน</span><span>ราคารวม VAT</span><span /></header>{selectedAddOns.map(product => { const quantity = addOns[product.id]; const billed = addOnQuantityToBill(product); const outcome = addOnOutcomes[product.id]; return <div key={product.id}><span><b>{product.name}</b><small>{product.type === "PRODUCT" ? `สินค้า · ${product.code}` : product.type === "SERVICE" ? `บริการ · ${product.code}` : `คอร์ส · ${product.code}`}</small></span><span className="qty-control"><button type="button" onClick={() => setAddOnQuantity(product.id, quantity - 1)}>−</button><b>{quantity}</b><button type="button" onClick={() => setAddOnQuantity(product.id, quantity + 1)}>+</button></span><strong>{money(Number(product.finalPrice) * billed)}</strong><button type="button" className="addon-remove" onClick={() => removeAddOn(product.id)}>ลบ</button>
-              {product.type !== "COURSE" && (
+              {product.type === "COURSE" ? (
+                <div className="addon-usage">
+                  <label>
+                    <input
+                      type="checkbox"
+                      aria-label={`ใช้คอร์สครั้งแรกในนัดนี้ ${product.name}`}
+                      checked={outcome?.status === "USED"}
+                      onChange={event => setAddOnOutcomes(current => ({
+                        ...current,
+                        [product.id]: event.target.checked
+                          ? { status: "USED", usedQuantity: 1 }
+                          : { status: "NOT_USED", usedQuantity: 0 },
+                      }))}
+                    />
+                    ใช้คอร์สครั้งแรกในนัดนี้
+                  </label>
+                  {outcome?.status === "USED" && (
+                    <small>ระบบบันทึกการใช้ 1 ครั้ง และตัดจากสิทธิ์เมื่อชำระครบ</small>
+                  )}
+                </div>
+              ) : (
                 <div className="addon-usage">
                   <label>ผลการใช้
                     <select

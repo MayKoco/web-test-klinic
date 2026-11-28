@@ -23,6 +23,7 @@ type Ticket = {
     isTest: boolean;
   } | null;
   invoice: { id: string; number: string; pdfStatus: string } | null;
+  receipt?: { id: string; number: string; pdfStatus: string } | null;
   evidence: {
     id: string;
     status: string;
@@ -111,11 +112,11 @@ export function SubscriptionTicket({
     }, 10000);
     return () => clearInterval(timer);
   }, [token, refresh]);
-  async function download() {
+  async function download(kind: "invoice" | "receipt" = "invoice") {
     setBusy(true);
     try {
       const r = await fetch(
-        `${apiBase}/subscription-orders/${id}/invoice/download`,
+        `${apiBase}/subscription-orders/${id}/${kind}/download`,
         { headers: { "X-Subscription-Ticket": token } },
       );
       if (!r.ok) {
@@ -125,7 +126,7 @@ export function SubscriptionTicket({
       const url = URL.createObjectURL(await r.blob());
       const a = document.createElement("a");
       a.href = url;
-      a.download = `${ticket?.invoice?.number || "invoice"}.pdf`;
+      a.download = `${ticket?.[kind]?.number || kind}.pdf`;
       a.click();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (e) {
@@ -403,22 +404,41 @@ export function SubscriptionTicket({
                     </div>
                   </section>
                 )}
+                {ticket.receipt && (
+                  <section className={styles.card}>
+                    <div className={styles.cardHeader}><h2>{
+                      "ใบเสร็จรับเงิน"
+                    }</h2></div>
+                    <div className={styles.cardBody}>
+                      <div className={styles.invoice}>
+                        <span className={styles.documentIcon}><Icon name="file" /></span>
+                        <div><strong>{ticket.receipt.number}</strong><p>{ticket.receipt.pdfStatus === "READY" ? "เอกสารพร้อมดาวน์โหลด · PDF" : ticket.receipt.pdfStatus === "FAILED" ? "จัดเตรียม PDF ไม่สำเร็จ กรุณาติดต่อเจ้าหน้าที่" : "กำลังจัดเตรียมเอกสาร PDF"}</p></div>
+                        <button
+                          type="button"
+                          className={styles.primary}
+                          disabled={busy || ticket.receipt.pdfStatus !== "READY"}
+                          onClick={() => void download("receipt")}
+                        >{"ดาวน์โหลดใบเสร็จ PDF"}</button>
+                      </div>
+                    </div>
+                  </section>
+                )}
                 <section className={styles.card}>
                   <div className={styles.cardHeader}>
                     <div>
                       <h2>
                         <Icon name="file" />{" "}
-                        {free ? "เอกสารแพ็กเกจฟรี" : "Invoice และการโอนชำระ"}
+                        {free ? "การอนุมัติแพ็กเกจฟรี" : "Invoice และการโอนชำระ"}
                       </h2>
                       <p>
                         {free
-                          ? "ติดตามการอนุมัติและดาวน์โหลดเอกสารแพ็กเกจของคุณ"
+                          ? "ติดตามการอนุมัติและการเตรียมคลินิกของคุณ"
                           : "ดาวน์โหลดใบแจ้งหนี้ โอนชำระตามยอด และส่งหลักฐานให้เจ้าหน้าที่ตรวจสอบ"}
                       </p>
                     </div>
                   </div>
                   <div className={styles.cardBody}>
-                    <div className={styles.invoice}>
+                    {(!free || ticket.invoice) && <div className={styles.invoice}>
                       <span className={styles.documentIcon}>
                         <Icon name="file" />
                       </span>
@@ -444,7 +464,7 @@ export function SubscriptionTicket({
                           ? ` ${ticket.invoice.number}`
                           : "เอกสาร"}
                       </button>
-                    </div>
+                    </div>}
                     {free ? (
                       <div className={styles.info}>
                         <Icon name="shield" />
@@ -680,10 +700,10 @@ export function SubscriptionTicket({
                         <dt>โควตาสาขา</dt>
                         <dd>สูงสุด {ticket.branchLimit} สาขา</dd>
                       </div>
-                      <div>
+                      {(!free || ticket.invoice) && <div>
                         <dt>เลขที่ใบแจ้งหนี้</dt>
                         <dd>{ticket.invoice?.number || "ยังไม่ออกเอกสาร"}</dd>
-                      </div>
+                      </div>}
                       <div>
                         <dt>สถานะคำขอ</dt>
                         <dd>

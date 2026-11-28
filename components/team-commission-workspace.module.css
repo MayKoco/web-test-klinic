@@ -1,0 +1,67 @@
+.content {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+}
+
+.month {
+  display: grid;
+  gap: 4px;
+  font-size: .875rem;
+}
+
+.month input {
+  min-height: 44px;
+  padding: 6px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+}
+
+.metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(13rem, 100%), 1fr));
+  gap: 12px;
+}
+
+.metrics strong {
+  display: block;
+  margin-top: 8px;
+  font-size: 1.5rem;
+  color: var(--blue-dark);
+}
+
+.overflow {
+  overflow-x: auto;
+}
+
+.table {
+  width: 100%;
+  min-width: 36rem;
+  margin-top: 12px;
+  border-collapse: collapse;
+}
+
+.table th,
+.table td {
+  border-bottom: 1px solid var(--line);
+  padding: 10px 8px;
+  text-align: left;
+}
+
+.table thead {
+  background: var(--canvas);
+}
+
+.pagination,
+.detail {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.pagination {
+  margin-top: 12px;
+}

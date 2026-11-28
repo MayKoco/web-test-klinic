@@ -6,7 +6,7 @@ import { ClinicSessionProfile, hasOwnerRole } from "@/lib/clinic-session";
 import { clearOwnerSession } from "@/lib/owner-session";
 
 type SidebarProps = {
-  active: "dashboard" | "patients" | "queue" | "scheduling" | "timeline-mock" | "treatments" | "catalog" | "promotions" | "inventory" | "sales" | "payments" | "resources" | "settings" | "users" | "organization";
+  active: "dashboard" | "patients" | "queue" | "scheduling" | "timeline-mock" | "treatments" | "catalog" | "promotions" | "inventory" | "sales" | "payments" | "resources" | "settings" | "users" | "organization" | "commissions";
   profile?: ClinicSessionProfile | null;
 };
 
@@ -16,6 +16,7 @@ type MenuItem = {
   icon: string;
   label: string;
   anyPermission?: string[];
+  allPermissions?: string[];
 };
 
 const groups: Array<{ label: string; ownerOnly?: boolean; items: MenuItem[] }> = [
@@ -39,6 +40,7 @@ const groups: Array<{ label: string; ownerOnly?: boolean; items: MenuItem[] }> =
       { id: "inventory", href: "/inventory", icon: "▤", label: "คลังสินค้า / Lot", anyPermission: ["CATALOG_VIEW"] },
       { id: "sales", href: "/sales", icon: "฿", label: "การขาย", anyPermission: ["SALE_VIEW"] },
       { id: "payments", href: "/payments", icon: "▭", label: "การชำระเงิน", anyPermission: ["PAYMENT_VIEW"] },
+      { id: "commissions", href: "/commissions", icon: "%", label: "ค่าคอมมิชชันทีม", allPermissions: ["COMMISSION_VIEW", "COMMISSION_MANAGE"] },
     ],
   },
   {
@@ -96,7 +98,10 @@ export default function AppSidebar({ active, profile }: SidebarProps) {
     .filter((group) => !group.ownerOnly || ownerVisible)
     .map((group) => ({
       ...group,
-      items: group.items.filter((item) => !item.anyPermission || item.anyPermission.some((permission) => permissions?.includes(permission))),
+      items: group.items.filter((item) =>
+        (!item.anyPermission || item.anyPermission.some((permission) => permissions?.includes(permission))) &&
+        (!item.allPermissions || item.allPermissions.every((permission) => permissions?.includes(permission))),
+      ),
     }))
     .filter((group) => group.items.length > 0);
 
