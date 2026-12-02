@@ -208,7 +208,12 @@ export default function OwnerPortal() {
           <h1>{owner.firstName} {owner.lastName}</h1>
           <p>{owner.email}</p>
         </div>
-        <button className="ghost-button" onClick={logout}>ออกจากระบบ</button>
+        <div className="flex flex-wrap items-center gap-2">
+          <Link className="secondary-button" href={selectedOrganization
+            ? `/organization/subscriptions?organizationId=${encodeURIComponent(selectedOrganization.id)}`
+            : "/organization/subscriptions"}>จัดการแพ็กเกจ</Link>
+          <button className="ghost-button" onClick={logout}>ออกจากระบบ</button>
+        </div>
       </header>
       {error && <div className="notice error owner-portal-notice">{error}</div>}
       {success && <div className="notice success owner-portal-notice">{success}</div>}

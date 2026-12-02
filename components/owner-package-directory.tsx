@@ -1,5 +1,7 @@
 "use client";
 
+import Link from "next/link";
+
 import {
   FormEvent,
   useCallback,
@@ -9,6 +11,7 @@ import {
   useState,
 } from "react";
 import { apiRequest } from "@/lib/api";
+import { packageDurationLabel } from "@/lib/package-duration";
 import { createClientId } from "@/lib/client-id";
 import { readOwnerDirectoryPages } from "@/lib/owner-directory-pages";
 import styles from "./owner-package-directory.module.css";
@@ -33,7 +36,6 @@ type Plan = {
   startsAt: string | null;
   expiresAt: string | null;
   subscriptionDays: number;
-  renewalAmountMinor: number | null;
   canCreate: boolean;
   status: "ACTIVE" | "EXPIRED" | "PENDING_START";
 };
@@ -43,6 +45,7 @@ type Offer = {
   name: string;
   price: string;
   subscriptionDays: number;
+  durationMinutes?: number | null;
   branchLimit: number;
 };
 
@@ -58,7 +61,7 @@ type Order = {
 
 type DialogState =
   | { kind: "purchase" }
-  | { kind: "branch" | "renew"; plan: Plan }
+  | { kind: "branch"; plan: Plan }
   | { kind: "ticket"; order: Order };
 
 type Filter = "all" | "quota" | "current";
@@ -146,8 +149,6 @@ function dialogTitle(dialog: DialogState) {
   switch (dialog.kind) {
     case "branch":
       return "สร้างสาขาใหม่";
-    case "renew":
-      return "ต่ออายุแพ็กเกจเดิม";
     case "purchase":
       return "ซื้อแพ็กเกจเพิ่ม";
     case "ticket":
@@ -321,16 +322,10 @@ export function OwnerPackageDirectory({
         };
         if (!billing.name || !billing.address)
           throw new Error("กรุณากรอกชื่อผู้ซื้อและที่อยู่สำหรับออก Invoice");
-        const path =
-          dialog.kind === "purchase"
-            ? `${base}/package-orders`
-            : `${base}/subscriptions/${dialog.plan.id}/renewal-orders`;
-        const data = await submit(
-          path,
-          dialog.kind === "purchase"
-            ? { billing, packageId: text("packageId") }
-            : { billing },
-        );
+        const data = await submit(`${base}/package-orders`, {
+          billing,
+          packageId: text("packageId"),
+        });
         setTicketUrl(data.ticketUrl ?? "");
         setNotice("ส่งคำขอแล้ว กรุณาติดตาม Invoice ใน Ticket");
       }
@@ -679,16 +674,12 @@ export function OwnerPackageDirectory({
                               : "ยังเปิดสร้างสาขาไม่ได้"}
                         </span>
                       )}
-                      {plan.renewalAmountMinor !== null && (
-                        <button
-                          type="button"
-                          className={styles.linkButton}
-                          disabled={busy}
-                          onClick={() => openDialog({ kind: "renew", plan })}
-                        >
-                          ต่ออายุแพ็กเกจเดิม
-                        </button>
-                      )}
+                      <Link className={styles.linkButton} href={{
+                        pathname: "/organization/subscriptions",
+                        query: { organizationId, subscriptionId: plan.id },
+                      }}>
+                        ต่ออายุหรือเปลี่ยนแพ็กเกจ
+                      </Link>
                     </footer>
                   </article>
                 );
@@ -896,64 +887,45 @@ export function OwnerPackageDirectory({
                 </>
               ) : (
                 <>
-                  {dialog.kind === "purchase" ? (
-                    <fieldset className={styles.offers}>
-                      <legend>เลือกแพ็กเกจ</legend>
-                      {loadingOffers ? (
-                        <p role="status">กำลังโหลดแพ็กเกจ</p>
-                      ) : offers?.length ? (
-                        offers.map((offer) => (
-                          <label key={offer.id}>
-                            <input
-                              type="radio"
-                              name="packageId"
-                              value={offer.id}
-                              required
-                            />
-                            <span>
-                              <strong>{offer.name}</strong>
-                              <small>
-                                {offer.branchLimit} สาขา ·{" "}
-                                {offer.subscriptionDays} วัน
-                              </small>
-                            </span>
-                            <b>{money(Number(offer.price))}</b>
-                          </label>
-                        ))
-                      ) : (
-                        <div className={styles.muted}>
-                          {offers ? (
-                            "ยังไม่มีแพ็กเกจที่เปิดขาย"
-                          ) : (
-                            <button
-                              className={styles.button}
-                              type="button"
-                              onClick={() => void loadOffers()}
-                            >
-                              ลองโหลดแพ็กเกจอีกครั้ง
-                            </button>
-                          )}
-                        </div>
-                      )}
-                    </fieldset>
-                  ) : (
-                    <dl className={styles.summary}>
-                      <div>
-                        <dt>หมดอายุปัจจุบัน</dt>
-                        <dd>{date(dialog.plan.expiresAt)}</dd>
+                  <fieldset className={styles.offers}>
+                    <legend>เลือกแพ็กเกจ</legend>
+                    {loadingOffers ? (
+                      <p role="status">กำลังโหลดแพ็กเกจ</p>
+                    ) : offers?.length ? (
+                      offers.map((offer) => (
+                        <label key={offer.id}>
+                          <input
+                            type="radio"
+                            name="packageId"
+                            value={offer.id}
+                            required
+                          />
+                          <span>
+                            <strong>{offer.name}</strong>
+                            <small>
+                              {offer.branchLimit} สาขา ·{" "}
+                              {packageDurationLabel(offer)}
+                            </small>
+                          </span>
+                          <b>{money(Number(offer.price))}</b>
+                        </label>
+                      ))
+                    ) : (
+                      <div className={styles.muted}>
+                        {offers ? (
+                          "ยังไม่มีแพ็กเกจที่เปิดขาย"
+                        ) : (
+                          <button
+                            className={styles.button}
+                            type="button"
+                            onClick={() => void loadOffers()}
+                          >
+                            ลองโหลดแพ็กเกจอีกครั้ง
+                          </button>
+                        )}
                       </div>
-                      <div>
-                        <dt>ระยะเวลาต่ออายุ</dt>
-                        <dd>{dialog.plan.subscriptionDays} วัน</dd>
-                      </div>
-                      <div>
-                        <dt>ยอดต่ออายุ</dt>
-                        <dd>
-                          {money((dialog.plan.renewalAmountMinor ?? 0) / 100)}
-                        </dd>
-                      </div>
-                    </dl>
-                  )}
+                    )}
+                  </fieldset>
                   <fieldset className={styles.billing}>
                     <legend>ข้อมูลสำหรับออก Invoice</legend>
                     <label>

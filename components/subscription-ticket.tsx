@@ -1,5 +1,6 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { packageDurationLabel } from "@/lib/package-duration";
 import styles from "./subscription-ticket.module.css";
 import { SubscriptionIcon as Icon } from "./subscription-registration";
 type Ticket = {
@@ -12,10 +13,14 @@ type Ticket = {
   paymentMethod: string;
   approvedAt: string | null;
   subscriptionDays: number;
+  durationMinutes?: number | null;
   branchLimit: number;
   requestStatus: string;
   paymentStatus: string;
   provisioningStatus: string;
+  renewalKind?: "CHANGE_PACKAGE" | "RENEW_ORIGINAL" | null;
+  renewalEffectiveAt?: string | null;
+  renewalExpiresAt?: string | null;
   bankDetails: {
     name: string;
     accountName: string;
@@ -44,6 +49,8 @@ const label: Record<string, string> = {
   NOT_STARTED: "ยังไม่เริ่มสร้าง",
   PAID: "รอเริ่มสร้าง",
   PROVISIONING: "กำลังสร้าง",
+  WAITING_EFFECTIVE: "ชำระแล้ว · รอวันมีผล",
+  NEEDS_REVIEW: "รอเจ้าหน้าที่ตรวจสอบเงื่อนไข",
   READY: "พร้อมใช้งาน",
   FAILED: "กำลังติดตามงานสร้าง",
   REJECTED: "ขอหลักฐานใหม่",
@@ -112,7 +119,9 @@ export function SubscriptionTicket({
     }, 10000);
     return () => clearInterval(timer);
   }, [token, refresh]);
-  async function download(kind: "invoice" | "receipt" = "invoice") {
+  async function download(kind: "invoice" | "receipt") {
+    if (!token || busy) return;
+    setError("");
     setBusy(true);
     try {
       const r = await fetch(
@@ -132,7 +141,6 @@ export function SubscriptionTicket({
     } catch (e) {
       setError(String(e));
     } finally {
-      uploadPending.current = false;
       setBusy(false);
     }
   }
@@ -204,6 +212,14 @@ export function SubscriptionTicket({
   const free = ticket?.paymentMethod === "FREE";
   const renewal = ticket?.purpose === "PACKAGE_RENEWAL";
   const additional = ticket?.purpose === "ADDITIONAL_PACKAGE";
+  const change = ticket?.renewalKind === "CHANGE_PACKAGE";
+  const renewalDate = (value?: string | null) => value ? new Intl.DateTimeFormat("th-TH", {
+    dateStyle: "medium",
+    timeStyle: "short",
+    timeZone: "Asia/Bangkok",
+  }).format(new Date(value)) : null;
+  const requestTitle = renewal ? "คำขอต่ออายุแพ็กเกจ" : "คำขอแพ็กเกจ";
+  const summaryTitle = renewal ? "สรุปคำขอต่ออายุแพ็กเกจ" : "สรุปคำขอสมัคร";
   const fulfillmentTitle = renewal
     ? "ต่ออายุแพ็กเกจ"
     : additional
@@ -215,6 +231,11 @@ export function SubscriptionTicket({
     !!ticket &&
     (free ? !!ticket.approvedAt : ticket.paymentStatus === "VERIFIED");
   const ready = ticket?.provisioningStatus === "READY";
+  const provisioningLabel = ticket
+    ? renewal && ticket.provisioningStatus === "NOT_STARTED"
+      ? "ยังไม่เริ่มต่ออายุ"
+      : label[ticket.provisioningStatus] || ticket.provisioningStatus
+    : "ยังไม่เริ่มสร้าง";
   const reviewing = ticket?.paymentStatus === "UNDER_REVIEW";
   const resubmit = ticket?.paymentStatus === "NEEDS_RESUBMISSION";
   const canUpload =
@@ -224,7 +245,7 @@ export function SubscriptionTicket({
     !authorized;
   const steps = free
     ? [
-        { title: "ส่งคำขอสมัคร", detail: "บันทึกคำขอแล้ว", done: true },
+        { title: renewal ? `ส่ง${requestTitle}` : "ส่งคำขอสมัคร", detail: "บันทึกคำขอแล้ว", done: true },
         {
           title: "เจ้าหน้าที่รับเรื่อง",
           detail: accepted ? "รับเรื่องแล้ว" : "รอเจ้าหน้าที่รับเรื่อง",
@@ -239,15 +260,13 @@ export function SubscriptionTicket({
         },
         {
           title: fulfillmentTitle,
-          detail: ticket
-            ? label[ticket.provisioningStatus] || ticket.provisioningStatus
-            : "ยังไม่เริ่มสร้าง",
+          detail: provisioningLabel,
           done: ready,
         },
       ]
     : [
         {
-          title: "ส่งคำขอสมัคร",
+          title: renewal ? `ส่ง${requestTitle}` : "ส่งคำขอสมัคร",
           detail: accepted
             ? "เจ้าหน้าที่รับเรื่องแล้ว"
             : "รอเจ้าหน้าที่รับเรื่อง",
@@ -276,17 +295,17 @@ export function SubscriptionTicket({
         },
         {
           title: fulfillmentTitle,
-          detail: ticket
-            ? label[ticket.provisioningStatus] || ticket.provisioningStatus
-            : "ยังไม่เริ่มสร้าง",
+          detail: provisioningLabel,
           done: ready,
         },
       ];
   const currentStep = steps.findIndex((step) => !step.done);
   const reassurance = renewal
-    ? ready
-      ? "ต่ออายุสำเร็จ สาขาเดิมกลับมาใช้งานได้ตามสถานะของแต่ละสาขา"
-      : "เมื่อยืนยันยอดโอนแล้ว ระบบจะเพิ่มอายุให้แพ็กเกจเดิม"
+    ? change
+      ? ready ? "แพ็กเกจใหม่มีผลแล้ว สาขาที่เลือกใช้งานได้ตามสิทธิ์" : "ระบบจะใช้แพ็กเกจและรายชื่อสาขาที่เลือกเมื่อรอบใหม่มีผล"
+      : ready
+        ? "ต่ออายุสำเร็จ สาขาเดิมกลับมาใช้งานได้ตามสถานะของแต่ละสาขา"
+        : "เมื่อยืนยันยอดโอนแล้ว ระบบจะเพิ่มอายุให้แพ็กเกจเดิม"
     : additional
       ? ready
         ? "แพ็กเกจพร้อมใช้แล้ว สร้างสาขาจากการ์ดแพ็กเกจในหน้าจัดการองค์กรได้"
@@ -297,8 +316,8 @@ export function SubscriptionTicket({
   return (
     <div className={styles.page}>
       <header className={styles.topbar}>
-        <a href="/subscription/plans" className={styles.brand}>
-          <span>K</span> Klinic <small>ONBOARDING</small>
+        <a href={renewal ? "/organization/subscriptions" : "/subscription/plans"} className={styles.brand}>
+          <span>K</span> Klinic <small>{renewal ? "OWNER PORTAL" : "ONBOARDING"}</small>
         </a>
         <span className={styles.secure}>
           <Icon name="shield" /> ลิงก์ติดตามคำขอส่วนบุคคล
@@ -307,7 +326,7 @@ export function SubscriptionTicket({
       <main className={styles.wrap}>
         <header className={styles.heading}>
           <div>
-            <p className={styles.eyebrow}>คำขอแพ็กเกจ</p>
+            <p className={styles.eyebrow}>{requestTitle}</p>
             <h1>ติดตามสถานะคำขอและการชำระเงิน</h1>
             <p className={styles.reference}>
               เลขอ้างอิง <span>{id}</span>
@@ -394,7 +413,7 @@ export function SubscriptionTicket({
                       </p>
                       <h2>{ticket.clinicName} พร้อมใช้งานแล้ว</h2>
                       <p>
-                        เริ่มนับอายุแพ็กเกจ {ticket.subscriptionDays} วัน ·
+                        เริ่มนับอายุแพ็กเกจ {packageDurationLabel(ticket)} ·
                         สูงสุด {ticket.branchLimit} สาขา
                       </p>
                       <p className={styles.activation}>
@@ -405,20 +424,25 @@ export function SubscriptionTicket({
                   </section>
                 )}
                 {ticket.receipt && (
-                  <section className={styles.card}>
-                    <div className={styles.cardHeader}><h2>{
-                      "ใบเสร็จรับเงิน"
-                    }</h2></div>
+                  <section className={styles.card} aria-labelledby="subscription-receipt-title">
+                    <div className={styles.cardHeader}>
+                      <h2 id="subscription-receipt-title">ใบเสร็จรับเงิน</h2>
+                    </div>
                     <div className={styles.cardBody}>
                       <div className={styles.invoice}>
                         <span className={styles.documentIcon}><Icon name="file" /></span>
-                        <div><strong>{ticket.receipt.number}</strong><p>{ticket.receipt.pdfStatus === "READY" ? "เอกสารพร้อมดาวน์โหลด · PDF" : ticket.receipt.pdfStatus === "FAILED" ? "จัดเตรียม PDF ไม่สำเร็จ กรุณาติดต่อเจ้าหน้าที่" : "กำลังจัดเตรียมเอกสาร PDF"}</p></div>
-                        <button
-                          type="button"
-                          className={styles.primary}
+                        <div>
+                          <strong>{ticket.receipt.number}</strong>
+                          <p>{ticket.receipt.pdfStatus === "READY"
+                            ? "เอกสารพร้อมดาวน์โหลด · PDF"
+                            : ticket.receipt.pdfStatus === "FAILED"
+                              ? "จัดเตรียมใบเสร็จไม่สำเร็จ กรุณาติดต่อเจ้าหน้าที่"
+                              : "กำลังจัดเตรียมเอกสาร PDF"}</p>
+                        </div>
+                        <button type="button" className={styles.primary}
                           disabled={busy || ticket.receipt.pdfStatus !== "READY"}
                           onClick={() => void download("receipt")}
-                        >{"ดาวน์โหลดใบเสร็จ PDF"}</button>
+                        >ดาวน์โหลดใบเสร็จ PDF</button>
                       </div>
                     </div>
                   </section>
@@ -435,6 +459,9 @@ export function SubscriptionTicket({
                           ? "ติดตามการอนุมัติและการเตรียมคลินิกของคุณ"
                           : "ดาวน์โหลดใบแจ้งหนี้ โอนชำระตามยอด และส่งหลักฐานให้เจ้าหน้าที่ตรวจสอบ"}
                       </p>
+                      {!free && !authorized && !ticket.receipt && (
+                        <p>เมื่อเจ้าหน้าที่ยืนยันรับเงินแล้ว คุณจะดาวน์โหลดใบเสร็จจากหน้านี้ได้ และระบบจะส่งลิงก์ให้ทางอีเมล</p>
+                      )}
                     </div>
                   </div>
                   <div className={styles.cardBody}>
@@ -457,7 +484,7 @@ export function SubscriptionTicket({
                       <button
                         className={styles.primary}
                         disabled={busy || ticket.invoice?.pdfStatus !== "READY"}
-                        onClick={() => void download()}
+                        onClick={() => void download("invoice")}
                       >
                         ดาวน์โหลด
                         {ticket.invoice
@@ -656,13 +683,13 @@ export function SubscriptionTicket({
                 </section>
               </div>
               <aside className={styles.sidebar}>
-                <section className={styles.card} aria-label="สรุปคำขอสมัคร">
+                <section className={styles.card} aria-label={summaryTitle}>
                   <div className={styles.summaryHead}>
                     <span className={styles.documentIcon}>
                       <Icon name="building" />
                     </span>
                     <div>
-                      <h2>สรุปคำขอสมัคร</h2>
+                      <h2>{summaryTitle}</h2>
                       <p>ข้อมูลองค์กรและแพ็กเกจที่เลือก</p>
                     </div>
                   </div>
@@ -675,10 +702,11 @@ export function SubscriptionTicket({
                         {label[ticket.paymentStatus] || ticket.paymentStatus}
                       </span>
                       <span className={styles.badge}>
-                        {label[ticket.provisioningStatus] ||
-                          ticket.provisioningStatus}
+                        {provisioningLabel}
                       </span>
                     </div>
+                    {renewalDate(ticket.renewalEffectiveAt) && <p>รอบใหม่มีผล {renewalDate(ticket.renewalEffectiveAt)}</p>}
+                    {renewalDate(ticket.renewalExpiresAt) && <p>วันหมดอายุใหม่ {renewalDate(ticket.renewalExpiresAt)}</p>}
                     <p className={styles.money}>
                       {new Intl.NumberFormat("th-TH", {
                         style: "currency",
@@ -694,7 +722,7 @@ export function SubscriptionTicket({
                       </div>
                       <div>
                         <dt>ระยะเวลาใช้งาน</dt>
-                        <dd>{ticket.subscriptionDays} วัน</dd>
+                        <dd>{packageDurationLabel(ticket)}</dd>
                       </div>
                       <div>
                         <dt>โควตาสาขา</dt>
