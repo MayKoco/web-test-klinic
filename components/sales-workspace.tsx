@@ -16,13 +16,23 @@ type CatalogItem = {
 };
 type Patient = { id:string; hn:string; firstName:string; lastName:string; phone?:string; nickname?:string };
 type CartLine = { key:string; itemType:ItemType; itemId:string; category:Category; code:string; name:string; basePrice:number; price:number; discountType:"NONE"|"PERCENT"|"AMOUNT"; discountValue:number; discountAmount:number; quantity:number; detail?:string; promotion?:CatalogItem["promotion"] };
+type StockShortage = {
+  productId: string;
+  name: string;
+  unit: string | null;
+  requiredQuantity: string;
+  availableQuantity: string;
+  shortageQuantity: string;
+};
+type LowStockWarning = { productId: string; name: string; currentStock: string; minStock: string };
 type Preview = {
   patientRequired:boolean;
   lines:{ itemType:ItemType; itemId:string; code:string; name:string; quantity:number; unitBasePrice:string; baseAmount:string; discountType:"NONE"|"PERCENT"|"AMOUNT";discountValue:string;discountAmount:string; netAmount:string;promotion?:{id:string;code:string;name:string;version:number}|null }[];
   totals:{ subtotal:string; discountAmount:string; taxAmount:string; netAmount:string };
   warnings:string[];
+  stockShortages?: StockShortage[];
 };
-type Sale = { id:string; saleNo:string; status:string; subtotal:string;discountAmount:string;taxAmount:string;netAmount:string;paidAmount:string;balanceAmount:string;lines?:{id:string;itemNameSnapshot:string;quantity:number;baseAmount:string;discountAmount:string;netAmount:string;promotionCodeSnapshot?:string|null;promotionNameSnapshot?:string|null}[] };
+type Sale = { lowStockWarnings?: LowStockWarning[]; id:string; saleNo:string; status:string; subtotal:string;discountAmount:string;taxAmount:string;netAmount:string;paidAmount:string;balanceAmount:string;lines?:{id:string;itemNameSnapshot:string;quantity:number;baseAmount:string;discountAmount:string;netAmount:string;promotionCodeSnapshot?:string|null;promotionNameSnapshot?:string|null}[] };
 type PaymentResult = { sale:Sale; issuedEntitlements:{id:string; entitlementType:string; totalUnits:number; remainingUnits:number}[] };
 type Commerce = {
   summary:{ totalPaid:string; netCollected:string; outstandingAmount:string; saleCount:number; activeEntitlementCount:number; remainingServiceUnits:number; remainingCourseUnits:number };
@@ -36,6 +46,7 @@ const categoryMeta:Record<Category,{label:string;icon:string}> = {
   COURSE:{label:"คอร์ส",icon:"◎"}, PACKAGE:{label:"แพ็กเกจ",icon:"▦"},
 };
 const money=(value:string|number|undefined)=>new Intl.NumberFormat("th-TH",{style:"currency",currency:"THB",minimumFractionDigits:0,maximumFractionDigits:2}).format(Number(value??0));
+const stockQuantity = new Intl.NumberFormat("th-TH", { maximumFractionDigits: 3 });
 const errorText=(error:unknown)=>{const e=error as ApiClientError;return e.code?`${e.code}: ${e.message}`:(e.message||"เกิดข้อผิดพลาด");};
 
 export default function SalesWorkspace(){
@@ -48,7 +59,14 @@ export default function SalesWorkspace(){
   const [category,setCategory]=useState<Category>("ALL");
   const [query,setQuery]=useState("");
   const [cart,setCart]=useState<CartLine[]>([]);
-  const [preview,setPreview]=useState<Preview|null>(null);
+  const [previewResult, setPreviewResult] = useState<{ requestBody: string; data: Preview } | null>(null);
+  const previewBody = JSON.stringify({
+    patientId: patientId || undefined,
+    lines: cart.map(({ itemType, itemId, quantity }) => ({ itemType, itemId, quantity })),
+  });
+  const preview = previewResult?.requestBody === previewBody ? previewResult.data : null;
+  const stockShortages = preview?.stockShortages ?? [];
+
   const [commerce,setCommerce]=useState<Commerce|null>(null);
   const [note,setNote]=useState("");
   const [loading,setLoading]=useState(true);
@@ -80,17 +98,30 @@ export default function SalesWorkspace(){
     });
   },[load]);
 
-  useEffect(()=>{
-    if(!token||!cart.length){queueMicrotask(()=>{setPreview(null);setPreviewing(false);});return;}
-    const timer=window.setTimeout(async()=>{
+  useEffect(() => {
+    if (!token || !cart.length) return;
+    const request = new AbortController();
+    const timer = window.setTimeout(async () => {
       setPreviewing(true);
-      try{
-        const response=await apiRequest<Preview>("/sales/preview",{method:"POST",token,body:JSON.stringify({patientId:patientId||undefined,lines:cart.map(({itemType,itemId,quantity})=>({itemType,itemId,quantity}))})});
-        setPreview(response.data);
-      }catch(error){setPreview(null);setNotice({kind:"error",text:errorText(error)});}finally{setPreviewing(false);}
-    },250);
-    return()=>window.clearTimeout(timer);
-  },[cart,patientId,token]);
+      try {
+        const response = await apiRequest<Preview>("/sales/preview", {
+          method: "POST", token, body: previewBody, signal: request.signal,
+        });
+        if (!request.signal.aborted) setPreviewResult({ requestBody: previewBody, data: response.data });
+      } catch (error) {
+        if (!request.signal.aborted) {
+          setPreviewResult(null);
+          setNotice({ kind: "error", text: errorText(error) });
+        }
+      } finally {
+        if (!request.signal.aborted) setPreviewing(false);
+      }
+    }, 250);
+    return () => {
+      window.clearTimeout(timer);
+      request.abort();
+    };
+  }, [cart.length, previewBody, token]);
 
   useEffect(()=>{
     if(!token||!patientId){queueMicrotask(()=>setCommerce(null));return;}
@@ -113,8 +144,8 @@ export default function SalesWorkspace(){
   function changeQuantity(key:string,quantity:number){setCart(current=>quantity<1?current.filter(line=>line.key!==key):current.map(line=>line.key===key?{...line,quantity}:line));}
 
   async function checkout(){
-    if(!cart.length)return;
-    if(preview?.patientRequired&&!patientId){setNotice({kind:"error",text:"รายการนี้เป็นบริการหรือคอร์ส กรุณาเลือกลูกค้าก่อนยืนยัน"});return;}
+    if (!cart.length || !preview || stockShortages.length || previewing) return;
+    if(preview.patientRequired&&!patientId){setNotice({kind:"error",text:"รายการนี้เป็นบริการหรือคอร์ส กรุณาเลือกลูกค้าก่อนยืนยัน"});return;}
     setSaving(true); setNotice(null);
     try{
       const body={patientId:patientId||undefined,note:note.trim()||undefined,lines:cart.map(({itemType,itemId,quantity})=>({itemType,itemId,quantity}))};
@@ -133,7 +164,7 @@ export default function SalesWorkspace(){
         body:JSON.stringify({amount:Number(payment.amount),method:payment.method,reference:payment.reference.trim()||undefined,paidAt:new Date().toISOString()}),
       });
       setReceipt({sale:result.data.sale,entitlements:result.data.issuedEntitlements.length});
-      setPayment(null); setCart([]); setPreview(null); setNote("");
+      setPayment(null); setCart([]); setPreviewResult(null); setPreviewing(false); setNote("");
       setNotice({kind:"success",text:`รับชำระ ${money(payment.amount)} สำหรับ ${result.data.sale.saleNo} เรียบร้อย`});
       if(patientId){const summary=await apiRequest<Commerce>(`/patients/${patientId}/commerce-summary`,{token});setCommerce(summary.data);}
     }catch(error){setNotice({kind:"error",text:errorText(error)});}finally{setSaving(false);}
@@ -176,8 +207,20 @@ export default function SalesWorkspace(){
             })}</div>}
             <label className="sale-note">บันทึกในใบขาย<textarea value={note} onChange={e=>setNote(e.target.value)} placeholder="เช่น ลูกค้าขอใบเสร็จฉบับเต็ม"/></label>
             {preview?.patientRequired&&!patientId&&<div className="patient-required">เลือกผู้รับบริการก่อนยืนยัน เพื่อออกสิทธิ์บริการหรือคอร์สให้ถูกคน</div>}
+            {stockShortages.length > 0 && (
+              <div className="sale-stock-message shortage" role="alert">
+                <strong>สินค้าไม่พอสำหรับรายการนี้</strong>
+                <ul>{stockShortages.map((item) => (
+                  <li key={item.productId}>
+                    {item.name} · ต้องใช้ {stockQuantity.format(Number(item.requiredQuantity))}
+                    {" · "}พร้อมเบิก {stockQuantity.format(Number(item.availableQuantity))}
+                    {" · "}ขาด {stockQuantity.format(Number(item.shortageQuantity))} {item.unit}
+                  </li>
+                ))}</ul>
+              </div>
+            )}
             <div className="cart-totals"><div><span>ยอดก่อนส่วนลด</span><b>{previewing?"…":money(preview?.totals.subtotal)}</b></div><div className="discount"><span>ส่วนลด</span><b>− {money(preview?.totals.discountAmount)}</b></div><div className="grand-total"><span>ยอดสุทธิ</span><b>{previewing?"กำลังคำนวณ":money(preview?.totals.netAmount)}</b></div></div>
-            <button className="primary-button checkout-button" disabled={!cart.length||!preview||previewing||saving||(preview.patientRequired&&!patientId)} onClick={()=>void checkout()}>{saving?"กำลังสร้างใบขาย…":"ตรวจสอบและรับชำระ →"}</button>
+            <button className="primary-button checkout-button" disabled={!cart.length||!preview||previewing||saving||stockShortages.length>0||(preview.patientRequired&&!patientId)} onClick={()=>void checkout()}>{saving?"กำลังสร้างใบขาย…":"ตรวจสอบและรับชำระ →"}</button>
             <p className="cart-footnote">ราคาถูกคำนวณจาก API และ snapshot เมื่อสร้างใบขาย</p>
           </aside>
         </section>
@@ -186,7 +229,16 @@ export default function SalesWorkspace(){
       </div>
     </section>
 
-    {payment&&<div className="sales-modal-backdrop" role="presentation"><section className="sales-payment-modal" role="dialog" aria-modal="true" aria-labelledby="payment-title"><button className="modal-close" onClick={()=>setPayment(null)}>×</button><span className="payment-mark">฿</span><p className="eyebrow">PAYMENT</p><h2 id="payment-title">รับชำระ {payment.sale.saleNo}</h2><p>ใบขายถูกยืนยันแล้ว เลือกช่องทางและตรวจสอบยอดก่อนบันทึก</p><div className="payment-due"><span>ยอดที่ต้องชำระ</span><b>{money(payment.sale.balanceAmount)}</b></div><div className="payment-methods">{[["QR","QR พร้อมเพย์"],["CASH","เงินสด"],["TRANSFER","โอนเงิน"],["CREDIT_CARD","บัตร"]].map(([value,label])=><button key={value} className={payment.method===value?"active":""} onClick={()=>setPayment(current=>current&&({...current,method:value}))}>{label}</button>)}</div><label>ยอดรับ<input type="number" min="0.01" step="0.01" value={payment.amount} onChange={e=>setPayment(current=>current&&({...current,amount:e.target.value}))}/></label><label>เลขอ้างอิง (ถ้ามี)<input value={payment.reference} onChange={e=>setPayment(current=>current&&({...current,reference:e.target.value}))} placeholder="Transaction / Slip reference"/></label><button className="primary-button" disabled={saving||!Number(payment.amount)} onClick={()=>void submitPayment()}>{saving?"กำลังบันทึก…":`ยืนยันรับชำระ ${money(payment.amount)}`}</button><button className="ghost-button" onClick={()=>setPayment(null)}>รับชำระภายหลัง</button></section></div>}
+    {payment&&<div className="sales-modal-backdrop" role="presentation"><section className="sales-payment-modal" role="dialog" aria-modal="true" aria-labelledby="payment-title"><button className="modal-close" onClick={()=>setPayment(null)}>×</button><span className="payment-mark">฿</span><p className="eyebrow">PAYMENT</p><h2 id="payment-title">รับชำระ {payment.sale.saleNo}</h2><p>ใบขายถูกยืนยันแล้ว เลือกช่องทางและตรวจสอบยอดก่อนบันทึก</p><div className="payment-due"><span>ยอดที่ต้องชำระ</span><b>{money(payment.sale.balanceAmount)}</b></div>
+      {!!payment.sale.lowStockWarnings?.length && (
+        <div className="sale-stock-message warning" role="status">
+          <strong>สินค้าถึงจุดเตือนสต็อกต่ำหลังยืนยันขาย</strong>
+          <ul>{payment.sale.lowStockWarnings.map((item) => (
+            <li key={item.productId}>{item.name} · ยอดในคลัง {stockQuantity.format(Number(item.currentStock))} · ขั้นต่ำ {stockQuantity.format(Number(item.minStock))}</li>
+          ))}</ul>
+        </div>
+      )}
+      <div className="payment-methods">{[["QR","QR พร้อมเพย์"],["CASH","เงินสด"],["TRANSFER","โอนเงิน"],["CREDIT_CARD","บัตร"]].map(([value,label])=><button key={value} className={payment.method===value?"active":""} onClick={()=>setPayment(current=>current&&({...current,method:value}))}>{label}</button>)}</div><label>ยอดรับ<input type="number" min="0.01" step="0.01" value={payment.amount} onChange={e=>setPayment(current=>current&&({...current,amount:e.target.value}))}/></label><label>เลขอ้างอิง (ถ้ามี)<input value={payment.reference} onChange={e=>setPayment(current=>current&&({...current,reference:e.target.value}))} placeholder="Transaction / Slip reference"/></label><button className="primary-button" disabled={saving||!Number(payment.amount)} onClick={()=>void submitPayment()}>{saving?"กำลังบันทึก…":`ยืนยันรับชำระ ${money(payment.amount)}`}</button><button className="ghost-button" onClick={()=>setPayment(null)}>รับชำระภายหลัง</button></section></div>}
     {receipt&&<div className="receipt-toast"><span>✓</span><div><b>ชำระเงินสำเร็จ</b><p>{receipt.sale.saleNo} · {money(receipt.sale.netAmount)}{receipt.entitlements?` · ออกสิทธิ์ ${receipt.entitlements} รายการ`:""}</p></div><button onClick={()=>setReceipt(null)}>×</button></div>}
   </main>;
 }

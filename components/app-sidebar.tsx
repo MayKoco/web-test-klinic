@@ -4,10 +4,12 @@ import { useEffect, useState } from "react";
 import { apiRequest } from "@/lib/api";
 import { ClinicSessionProfile, hasOwnerRole } from "@/lib/clinic-session";
 import { clearOwnerSession } from "@/lib/owner-session";
+import { STOCK_NOTIFICATION_CHANGE_EVENT, stockNotifications } from "@/lib/stock-notifications";
 
 type SidebarProps = {
-  active: "dashboard" | "patients" | "queue" | "scheduling" | "timeline-mock" | "treatments" | "catalog" | "promotions" | "inventory" | "sales" | "payments" | "resources" | "settings" | "users" | "organization" | "commissions";
+  active: "dashboard" | "patients" | "queue" | "scheduling" | "timeline-mock" | "treatments" | "catalog" | "promotions" | "inventory" | "stock-alerts" | "sales" | "payments" | "resources" | "settings" | "users" | "organization" | "commissions";
   profile?: ClinicSessionProfile | null;
+  onPermissionsResolved?: (permissions: string[]) => void;
 };
 
 type MenuItem = {
@@ -38,6 +40,7 @@ const groups: Array<{ label: string; ownerOnly?: boolean; items: MenuItem[] }> =
       { id: "catalog", href: "/catalog", icon: "◇", label: "ผลิตภัณฑ์และบริการ", anyPermission: ["CATALOG_VIEW"] },
       { id: "promotions", href: "/catalog?tab=BUNDLES", icon: "%", label: "แพ็กเกจและโปรโมชัน", anyPermission: ["CATALOG_VIEW"] },
       { id: "inventory", href: "/inventory", icon: "▤", label: "คลังสินค้า / Lot", anyPermission: ["CATALOG_VIEW"] },
+      { id: "stock-alerts", href: "/inventory/alerts", icon: "🔔", label: "แจ้งเตือนคลัง", anyPermission: ["CATALOG_VIEW"] },
       { id: "sales", href: "/sales", icon: "฿", label: "การขาย", anyPermission: ["SALE_VIEW"] },
       { id: "payments", href: "/payments", icon: "▭", label: "การชำระเงิน", anyPermission: ["PAYMENT_VIEW"] },
       { id: "commissions", href: "/commissions", icon: "%", label: "ค่าคอมมิชชันทีม", allPermissions: ["COMMISSION_VIEW", "COMMISSION_MANAGE"] },
@@ -59,7 +62,7 @@ const groups: Array<{ label: string; ownerOnly?: boolean; items: MenuItem[] }> =
   },
 ];
 
-export default function AppSidebar({ active, profile }: SidebarProps) {
+export default function AppSidebar({ active, profile, onPermissionsResolved }: SidebarProps) {
   const [ownerResolved, setOwnerResolved] = useState(false);
   const [permissions, setPermissions] = useState<string[] | null>(null);
 
@@ -74,6 +77,7 @@ export default function AppSidebar({ active, profile }: SidebarProps) {
       .then((result) => {
         if (cancelled) return;
         setPermissions(result.data.permissions);
+        onPermissionsResolved?.(result.data.permissions);
         setOwnerResolved(result.data.roles.includes("OWNER"));
         const saved = window.localStorage.getItem("klinic-test-profile");
         if (!saved) return;
@@ -86,13 +90,48 @@ export default function AppSidebar({ active, profile }: SidebarProps) {
       .catch(() => {
         if (!cancelled) {
           setPermissions([]);
+          onPermissionsResolved?.([]);
           setOwnerResolved(false);
         }
       });
 
     return () => { cancelled = true; };
-  }, [profile]);
+  }, [profile, onPermissionsResolved]);
 
+  const [unreadCount, setUnreadCount] = useState(0);
+  const canViewStockAlerts = permissions?.includes("CATALOG_VIEW") ?? false;
+
+  useEffect(() => {
+    const token = localStorage.getItem("klinic-test-token");
+    if (!canViewStockAlerts || !token) return;
+
+    let request: AbortController | undefined;
+    const refresh = () => {
+      if (document.visibilityState === "hidden") return;
+      request?.abort();
+      const current = new AbortController();
+      request = current;
+      void stockNotifications.unreadCount(token, current.signal)
+        .then(({ data }) => {
+          if (!current.signal.aborted) setUnreadCount(data.unreadCount);
+        })
+        .catch(() => {});
+    };
+
+    refresh();
+    const timer = window.setInterval(refresh, 60_000);
+    window.addEventListener(STOCK_NOTIFICATION_CHANGE_EVENT, refresh);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      request?.abort();
+      window.clearInterval(timer);
+      window.removeEventListener(STOCK_NOTIFICATION_CHANGE_EVENT, refresh);
+      document.removeEventListener("visibilitychange", refresh);
+    };
+  }, [canViewStockAlerts]);
+
+  const unreadLabel = unreadCount > 99 ? "99+" : unreadCount;
+  const alertLabel = unreadCount > 0 ? `แจ้งเตือนคลัง ยังไม่อ่าน ${unreadCount} รายการ` : "แจ้งเตือนคลัง";
   const ownerVisible = profile?.roles ? hasOwnerRole(profile) : ownerResolved;
   const visibleGroups = groups
     .filter((group) => !group.ownerOnly || ownerVisible)
@@ -129,10 +168,13 @@ export default function AppSidebar({ active, profile }: SidebarProps) {
                   key={`${item.href}-${item.label}`}
                   href={item.href}
                   className={active === item.id ? "active" : ""}
+                  aria-current={active === item.id ? "page" : undefined}
+                  aria-label={item.id === "stock-alerts" ? alertLabel : undefined}
                 >
                   <span className="sidebar-icon" aria-hidden="true">{item.icon}</span>
                   <span>{item.label}</span>
                   {item.id === "queue" && <i>LIVE</i>}
+                  {item.id === "stock-alerts" && unreadCount > 0 && <i aria-hidden="true">{unreadLabel}</i>}
                 </a>
               ))}
             </section>
@@ -153,8 +195,8 @@ export default function AppSidebar({ active, profile }: SidebarProps) {
       </aside>
       <nav className="mobile-app-nav" aria-label="เมนูหลักบนมือถือ">
         {visibleGroups.map((group) => group.items.map((item) => (
-          <a key={`mobile-${item.href}`} href={item.href} className={active === item.id ? "active" : ""}>
-            <span aria-hidden="true">{item.icon}</span><b>{item.label.replace(" / Check-in", "")}</b>
+          <a key={`mobile-${item.href}`} href={item.href} className={active === item.id ? "active" : ""} aria-current={active === item.id ? "page" : undefined} aria-label={item.id === "stock-alerts" ? alertLabel : undefined}>
+            <span aria-hidden="true">{item.icon}</span><b>{item.id === "stock-alerts" && unreadCount > 0 ? `แจ้งเตือน ${unreadLabel}` : item.label.replace(" / Check-in", "")}</b>
           </a>
         )))}
         <button className="mobile-logout" type="button" onClick={logout}>

@@ -1,9 +1,10 @@
 "use client";
 
-import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
+import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import AppSidebar from "@/components/app-sidebar";
 import { ApiClientError, apiRequest } from "@/lib/api";
 import { createClientId } from "@/lib/client-id";
+import { STOCK_EXPIRING_WINDOW_MS, STOCK_NOTIFICATION_CHANGE_EVENT } from "@/lib/stock-notifications";
 
 type ProductClass = "GENERAL" | "MEDICINE" | "MEDICAL_SUPPLY";
 type Product = {
@@ -20,7 +21,7 @@ type Product = {
     trackExpiry: boolean;
   };
 };
-type Lot = { id: string; lotNumber: string; manufacturedAt?: string; expiresAt?: string; onHand: string; discountType:"NONE"|"PERCENT"|"AMOUNT";discountValue:string;discountStartsAt?:string;discountEndsAt?:string };
+type Lot = { id: string; lotNumber: string; manufacturedAt?: string; expiresAt?: string; onHand: string };
 type Stock = {
   productId: string;
   code: string;
@@ -30,10 +31,19 @@ type Stock = {
   trackLot: boolean;
   trackExpiry: boolean;
   totalOnHand: string;
+  availableStock?: string;
+  expiredStock?: string;
   minStock: string;
   shortage: string;
   unallocatedOnHand: string;
+  systemLotBalance?: string;
   lots: Lot[];
+};
+type StockSummary = {
+  availableStock: string;
+  totalOnHand: string;
+  expiredStock: string;
+  counts: { total: number; lowStock: number; outOfStock: number; expiring: number; expired: number };
 };
 type ReceiptLine = { id: string; quantity: string; unitCost: string };
 type Receipt = {
@@ -90,21 +100,78 @@ const today = () => new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Ban
 const blankLine = (): DraftLine => ({ key: createClientId(), productMode: "EXISTING", productId: "", productSearch: "", lotChoice: "NEW", quantity: "1", unitCost: "", lotNumber: "", manufacturedAt: "", expiresAt: "", newProduct: { code: "", name: "", productClass: "GENERAL", unit: "ชิ้น", barcode: "", basePrice: "0", minStock: "0" } });
 const money = (value: string | number) => new Intl.NumberFormat("th-TH", { style: "currency", currency: "THB", minimumFractionDigits: 0, maximumFractionDigits: 2 }).format(Number(value));
 const qty = (value: string | number) => new Intl.NumberFormat("th-TH", { maximumFractionDigits: 3 }).format(Number(value));
+const summaryQty = new Intl.NumberFormat("th-TH", { minimumFractionDigits: 3, maximumFractionDigits: 3 });
 const date = (value?: string) => value ? new Intl.DateTimeFormat("th-TH", { dateStyle: "medium" }).format(new Date(value)) : "—";
 const errorText = (error: unknown) => { const value = error as ApiClientError; return value.code ? `${value.code}: ${value.message}` : value.message || "เกิดข้อผิดพลาด"; };
 
-export default function InventoryWorkspace() {
+const stockStatusLabels = {
+  low: "สินค้าใกล้หมด",
+  empty: "สินค้าหมด",
+  expiring: "มี Lot ใกล้หมดอายุ",
+  expired: "มี Lot หมดอายุ",
+} as const;
+
+type StockStatus = keyof typeof stockStatusLabels;
+const stockStatuses = Object.keys(stockStatusLabels) as StockStatus[];
+const stockFilters = ["all", ...stockStatuses] as const;
+
+function lotExpiryStatus(lot: Lot, now: number) {
+  if (!lot.expiresAt || Number(lot.onHand) <= 0 || lot.lotNumber === "SYSTEM-UNALLOCATED") return null;
+  const expiresAt = new Date(lot.expiresAt).getTime();
+  if (expiresAt <= now) return "expired";
+  if (expiresAt <= now + STOCK_EXPIRING_WINDOW_MS) return "expiring";
+  return null;
+}
+
+function getStockStatuses(item: Stock, now: number): StockStatus[] {
+  const available = Number(item.availableStock ?? item.totalOnHand);
+  const minimum = Number(item.minStock);
+  const expiryStatuses = new Set(item.lots.map(lot => lotExpiryStatus(lot, now)));
+  const matches = {
+    low: available > 0 && minimum > 0 && available <= minimum,
+    empty: available <= 0,
+    expiring: expiryStatuses.has("expiring"),
+    expired: Number(item.expiredStock ?? 0) > 0 || expiryStatuses.has("expired"),
+  };
+  return stockStatuses.filter(status => matches[status]);
+}
+
+async function loadStock(token: string, productId?: string) {
+  const params = new URLSearchParams({ includeZero: "true", limit: "100", sortBy: "name", sortOrder: "asc" });
+  if (productId) params.set("productId", productId);
+  const firstPage = await apiRequest<Stock[]>(`/inventory/stock?${params}`, { token });
+  const items = [...firstPage.data];
+  const totalPages = firstPage.meta?.totalPages ?? 1;
+  for (let page = 2; page <= totalPages; page += 1) {
+    params.set("page", String(page));
+    const result = await apiRequest<Stock[]>(`/inventory/stock?${params}`, { token });
+    items.push(...result.data);
+  }
+  return items;
+}
+
+export default function InventoryWorkspace({ focusedProductId, focusedLotId, initialStock }: { focusedProductId?: string; focusedLotId?: string; initialStock?: boolean }) {
   const [token, setToken] = useState("");
+  const [permissions, setPermissions] = useState<string[]>([]);
+  const [expandedProductIds, setExpandedProductIds] = useState(() => new Set(focusedProductId ? [focusedProductId] : []));
+  const removalDialog = useRef<HTMLDialogElement>(null);
+  const removalRequest = useRef<{ payload: string; key: string } | null>(null);
+  const [removal, setRemoval] = useState<{ product: Stock; lot: Lot; quantity: string; reason: string } | null>(null);
+  const [removalError, setRemovalError] = useState<string | null>(null);
   const [profile, setProfile] = useState<{ name: string; clinicCode: string } | null>(null);
-  const [tab, setTab] = useState<"RECEIVE" | "STOCK" | "ADJUST" | "HISTORY">("RECEIVE");
+  const [tab, setTab] = useState<"RECEIVE" | "STOCK" | "ADJUST" | "HISTORY">(focusedProductId || initialStock ? "STOCK" : "RECEIVE");
   const [products, setProducts] = useState<Product[]>([]);
   const [stock, setStock] = useState<Stock[]>([]);
+  const [stockSummary, setStockSummary] = useState<StockSummary | null>(null);
+  const [stockNow, setStockNow] = useState(0);
   const [receipts, setReceipts] = useState<Receipt[]>([]);
   const [adjustments, setAdjustments] = useState<Adjustment[]>([]);
   const [lots, setLots] = useState<Record<string, Lot[]>>({});
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [search, setSearch] = useState("");
+  const [stockFilter, setStockFilter] = useState<(typeof stockFilters)[number]>("all");
+  const stockSearch = useRef<HTMLInputElement>(null);
   const [notice, setNotice] = useState<{ kind: "success" | "error"; text: string } | null>(null);
   const [header, setHeader] = useState({ receivedAt: today(), externalDocumentNo: "", sourceName: "", note: "" });
   const [lines, setLines] = useState<DraftLine[]>([blankLine()]);
@@ -113,14 +180,17 @@ export default function InventoryWorkspace() {
   const load = useCallback(async (activeToken: string) => {
     setLoading(true);
     try {
-      const [catalogResult, stockResult, receiptResult, adjustmentResult] = await Promise.all([
+      const [catalogResult, stockResult, receiptResult, adjustmentResult, summaryResult] = await Promise.all([
         apiRequest<Product[]>("/catalog/items?type=PRODUCT&limit=100&sortBy=name&sortOrder=asc", { token: activeToken }),
-        apiRequest<Stock[]>("/inventory/stock?includeZero=true&limit=100&sortBy=name&sortOrder=asc", { token: activeToken }),
+        loadStock(activeToken, focusedProductId),
         apiRequest<Receipt[]>("/inventory/receipts?limit=30&sortBy=createdAt&sortOrder=desc", { token: activeToken }),
         apiRequest<Adjustment[]>("/inventory/adjustments?limit=30&sortBy=createdAt&sortOrder=desc", { token: activeToken }),
+        focusedProductId ? null : apiRequest<StockSummary>("/inventory/stock/summary", { token: activeToken }).catch(() => null),
       ]);
       setProducts(catalogResult.data.filter(item => item.status !== "INACTIVE"));
-      setStock(stockResult.data);
+      setStock(stockResult);
+      setStockSummary(summaryResult?.data ?? null);
+      setStockNow(Date.now());
       setReceipts(receiptResult.data);
       setAdjustments(adjustmentResult.data);
     } catch (error) {
@@ -128,7 +198,7 @@ export default function InventoryWorkspace() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [focusedProductId]);
 
   useEffect(() => {
     const savedToken = localStorage.getItem("klinic-test-token");
@@ -149,7 +219,23 @@ export default function InventoryWorkspace() {
     } catch (error) { setNotice({ kind: "error", text: errorText(error) }); }
   }, [lots, token]);
 
-  const filteredStock = useMemo(() => stock.filter(item => `${item.code} ${item.name}`.toLowerCase().includes(search.toLowerCase())), [stock, search]);
+  const stockRows = useMemo(() => stock.map(item => ({ item, statuses: getStockStatuses(item, stockNow) })), [stock, stockNow]);
+  const stockCounts = { all: stockRows.length, low: 0, empty: 0, expiring: 0, expired: 0 };
+  for (const { statuses } of stockRows) {
+    for (const status of statuses) stockCounts[status] += 1;
+  }
+  const filterCounts = stockSummary ? {
+    all: stockSummary.counts.total,
+    low: stockSummary.counts.lowStock,
+    empty: stockSummary.counts.outOfStock,
+    expiring: stockSummary.counts.expiring,
+    expired: stockSummary.counts.expired,
+  } : stockCounts;
+  const query = search.trim().toLowerCase();
+  const filteredStock = stockRows.filter(({ item, statuses }) =>
+    (stockFilter === "all" || statuses.includes(stockFilter)) &&
+    (item.code.toLowerCase().includes(query) || item.name.toLowerCase().includes(query)),
+  );
   const totals = useMemo(() => lines.reduce((result, line) => ({ quantity: result.quantity + Number(line.quantity || 0), cost: result.cost + Number(line.quantity || 0) * Number(line.unitCost || 0) }), { quantity: 0, cost: 0 }), [lines]);
   const adjustmentProduct = stock.find(item => item.productId === adjustment.productId);
   const adjustmentLot = adjustmentProduct?.lots.find(lot => lot.id === adjustment.lotId);
@@ -172,7 +258,7 @@ export default function InventoryWorkspace() {
         if (line.productMode !== "NEW" || line.productId) continue;
         const draft = line.newProduct;
         const trackExpiry = draft.productClass !== "GENERAL";
-        const response = await apiRequest<Product>("/catalog/products", { method: "POST", token, body: JSON.stringify({ code: draft.code.trim().toUpperCase(), name: draft.name.trim(), basePrice: Number(draft.basePrice || 0), discountType: "NONE", discountValue: 0, unit: draft.unit.trim(), barcode: draft.barcode.trim() || undefined, minStock: Number(draft.minStock || 0), productClass: draft.productClass, trackLot: true, trackExpiry }) });
+        const response = await apiRequest<Product>("/catalog/products", { method: "POST", token, body: JSON.stringify({ code: draft.code.trim().toUpperCase(), name: draft.name.trim(), basePrice: Number(draft.basePrice || 0), unit: draft.unit.trim(), barcode: draft.barcode.trim() || undefined, minStock: Number(draft.minStock || 0), productClass: draft.productClass, trackLot: true, trackExpiry }) });
         const created = response.data;
         resolvedLines[index] = { ...line, productId: created.id, productSearch: `${created.code} · ${created.name}` };
         updateLine(line.key, { productId: created.id, productSearch: `${created.code} · ${created.name}` });
@@ -242,18 +328,56 @@ export default function InventoryWorkspace() {
     finally { setSaving(false); }
   }
 
+  function openExpiredRemoval(product: Stock, lot: Lot) {
+    removalRequest.current = null;
+    setRemovalError(null);
+    setRemoval({ product, lot, quantity: lot.onHand, reason: "" });
+    removalDialog.current?.showModal();
+  }
+
+  async function submitExpiredRemoval(event: FormEvent) {
+    event.preventDefault();
+    if (!removal || saving) return;
+    const quantity = Number(removal.quantity);
+    const reason = removal.reason.trim();
+    if (!reason || quantity <= 0 || quantity > Number(removal.lot.onHand)) return;
+    const payload = JSON.stringify({ productId: removal.product.productId, lotId: removal.lot.id, quantity, reason });
+    if (removalRequest.current?.payload !== payload) {
+      removalRequest.current = { payload, key: createClientId() };
+    }
+    setSaving(true);
+    setRemovalError(null);
+    try {
+      const response = await apiRequest<{ adjustmentNo: string }>("/inventory/expired-lot-removals", {
+        method: "POST",
+        token,
+        headers: { "Idempotency-Key": removalRequest.current.key },
+        body: payload,
+      });
+      setNotice({ kind: "success", text: `นำออก ${qty(quantity)} ${removal.product.unit} จาก Lot ${removal.lot.lotNumber} แล้ว · ${response.data.adjustmentNo}` });
+      removalDialog.current?.close();
+      window.dispatchEvent(new Event(STOCK_NOTIFICATION_CHANGE_EVENT));
+      setLots({});
+      await load(token);
+    } catch (error) {
+      setRemovalError(errorText(error));
+    } finally {
+      setSaving(false);
+    }
+  }
+
   if (!token && !loading) return <main className="login-required"><div><b>ต้องเข้าสู่ระบบก่อน</b><p>หน้า Inventory ใช้ token และ clinic scope เดียวกับระบบทดสอบ</p><a href="/login">ไปหน้าเข้าสู่ระบบ</a></div></main>;
 
   return <main className="app-shell inventory-app">
-    <AppSidebar active="inventory" profile={profile} />
+    <AppSidebar active="inventory" profile={profile} onPermissionsResolved={setPermissions} />
     <section className="workspace">
       <header className="topbar inventory-topbar"><div><p className="eyebrow">INVENTORY LITE</p><h1>คลังสินค้าและ Lot</h1></div><div className="inventory-header-actions"><span className="inventory-api-dot">● API connected</span><button className="ghost-button" onClick={() => void load(token)} disabled={loading}>↻ รีเฟรช</button></div></header>
       <div className="content inventory-content">
         {notice && <div className={`notice ${notice.kind} inventory-notice`}><span>{notice.kind === "success" ? "✓" : "!"}</span>{notice.text}<button onClick={() => setNotice(null)}>×</button></div>}
-        <section className="inventory-hero">
+        {tab !== "STOCK" && <section className="inventory-hero">
           <div><p className="eyebrow light">STOCK OPERATIONS</p><h2>รับเข้าเป็นเอกสาร ตรวจสอบได้ถึง Lot</h2><p>บันทึกยอดทันทีเมื่อรับเข้า และใช้ประวัติ Movement เป็นหลักฐานทุกการเปลี่ยนแปลง</p></div>
           <div className="inventory-metrics"><div><small>สินค้า</small><b>{stock.length}</b></div><div><small>Lot ที่มีอยู่</small><b>{stock.reduce((sum, item) => sum + item.lots.length, 0)}</b></div><div><small>เอกสารล่าสุด</small><b>{receipts.length}</b></div></div>
-        </section>
+        </section>}
         <nav className="inventory-tabs" aria-label="ส่วนงานคลังสินค้า">
           <button className={tab === "RECEIVE" ? "active" : ""} onClick={() => setTab("RECEIVE")}><span>＋</span><b>รับสินค้าเข้า</b><small>สร้างเอกสารและ Lot</small></button>
           <button className={tab === "STOCK" ? "active" : ""} onClick={() => setTab("STOCK")}><span>▦</span><b>ยอดคงเหลือ</b><small>แยกสินค้าและ Lot</small></button>
@@ -312,7 +436,131 @@ export default function InventoryWorkspace() {
           </section>
         </form>}
 
-        {tab === "STOCK" && <section className="panel inventory-stock"><header><div><p className="eyebrow">CURRENT BALANCE</p><h3>ยอดคงเหลือสินค้า</h3></div><input type="search" value={search} onChange={event => setSearch(event.target.value)} placeholder="ค้นหาสินค้า…" /></header>{loading ? <Empty text="กำลังโหลดยอดคงเหลือ…" /> : !filteredStock.length ? <Empty text="ยังไม่มีข้อมูลสินค้า" /> : <div className="stock-table"><div className="stock-table-head"><span>สินค้า</span><span>ประเภท</span><span>ยอดรวม / ขั้นต่ำ</span><span>Lot / วันหมดอายุ / ส่วนลด</span></div>{filteredStock.map(item => {const isLow=Number(item.minStock)>0&&Number(item.totalOnHand)<=Number(item.minStock);return <article className={isLow?"low-stock-row":""} key={item.productId}><div><b>{item.name}</b><small>{item.code} · {item.unit}</small></div><span className={`class-pill ${item.productClass.toLowerCase()}`}>{item.productClass === "MEDICINE" ? "ยา" : item.productClass === "MEDICAL_SUPPLY" ? "เวชภัณฑ์" : "ทั่วไป"}</span><div className="stock-balance-cell"><strong className={Number(item.totalOnHand) < 0 ? "negative" : ""}>{qty(item.totalOnHand)} {item.unit}</strong><small>ขั้นต่ำ {qty(item.minStock)}{isLow?` · ขาด ${qty(item.shortage)}`:""}</small>{isLow&&<b>Stock ต่ำ</b>}</div><div className="stock-lots">{item.lots.length ? item.lots.map(lot => <LotDiscountEditor key={lot.id} lot={lot} unit={item.unit} token={token} saving={saving} setSaving={setSaving} onNotice={setNotice} onSaved={()=>void load(token)}/>) : <em>ยังไม่มี Lot</em>}{Number(item.unallocatedOnHand) !== 0 && <span className="unallocated"><b>ไม่ได้จัดสรร Lot</b><small>{qty(item.unallocatedOnHand)} {item.unit}</small></span>}</div></article>})}</div>}</section>}
+        {tab === "STOCK" && !focusedProductId && (
+          <section className="stock-summary" aria-label="สรุปยอดคลังของสาขา" aria-busy={loading}>
+            <div><h3>ยอดพร้อมเบิกได้รวม</h3><strong>{stockSummary ? summaryQty.format(Number(stockSummary.availableStock)) : "—"}</strong><p>ผลรวมยอดที่เบิกได้จริงในสาขา</p></div>
+            <div><h3>ยอดคงคลังรวม</h3><strong>{stockSummary ? summaryQty.format(Number(stockSummary.totalOnHand)) : "—"}</strong><p>ยอดคงคลังตามระบบของสาขาปัจจุบัน</p></div>
+            <div><h3>ยอด Lot หมดอายุ</h3><strong>{stockSummary ? summaryQty.format(Number(stockSummary.expiredStock)) : "—"}</strong><p>แยกจากยอดพร้อมเบิกขายหรือใช้งาน</p></div>
+            <div><h3>สินค้าถึงขั้นต่ำ / หมดสต็อก</h3><strong>{stockSummary ? `${stockSummary.counts.lowStock} / ${stockSummary.counts.outOfStock}` : "—"}</strong><p>เทียบยอดพร้อมเบิกกับขั้นต่ำของสินค้า</p></div>
+            {!loading && !stockSummary && <p role="status">โหลดสรุปยอดคลังไม่สำเร็จ</p>}
+          </section>
+        )}
+
+        {tab === "STOCK" && (
+          <section className="panel inventory-stock">
+            <header>
+              <div className="stock-title">
+                <h3>ยอดคงเหลือสินค้า</h3>
+                {!loading && <span className="stock-result-count" role="status">{filteredStock.length} รายการ</span>}
+              </div>
+              {focusedProductId ? (
+                <a className="ghost-button" href="/inventory?tab=stock">ดูคลังทั้งหมด</a>
+              ) : (
+                <div className="stock-search">
+                  <span className="stock-search-icon" aria-hidden="true" />
+                  <input ref={stockSearch} type="search" value={search} onChange={event => setSearch(event.target.value)} placeholder="ค้นหาชื่อสินค้าหรือ SKU…" aria-label="ค้นหาชื่อสินค้าหรือ SKU" />
+                  {search && <button type="button" aria-label="ล้างคำค้นหา" onClick={() => { setSearch(""); stockSearch.current?.focus(); }}>×</button>}
+                </div>
+              )}
+            </header>
+            <div className="stock-status-legend" role="group" aria-label="กรองตามสถานะสินค้า">
+              {stockFilters.map(status => (
+                <button key={status} type="button" aria-pressed={stockFilter === status} disabled={loading}
+                  onClick={() => setStockFilter(status)}>
+                  {status !== "all" && <span className={`stock-status-dot ${status}`} aria-hidden="true" />}
+                  {status === "all" ? "ทั้งหมด" : stockStatusLabels[status]}
+                  {!loading && <span className="stock-filter-count">{filterCounts[status]}</span>}
+                </button>
+              ))}
+            </div>
+            {loading ? <Empty text="กำลังโหลดยอดคงเหลือ…" /> : !filteredStock.length ? (
+              <div className="stock-empty">
+                <Empty text={query || stockFilter !== "all" ? "ไม่พบสินค้าตามเงื่อนไข" : "ยังไม่มีข้อมูลสินค้า"} />
+                {(query || stockFilter !== "all") && <button type="button" className="ghost-button" onClick={() => { setSearch(""); setStockFilter("all"); }}>ล้างตัวกรอง</button>}
+              </div>
+            ) : (
+              <div className="stock-table">
+                <div className="stock-table-head"><span>สินค้า</span><span>ประเภท</span><span>พร้อมเบิก / ยอดรวม</span><span>สถานะ / Lot</span></div>
+                {filteredStock.map(({ item, statuses: activeStatuses }) => {
+                  const usable = Number(item.availableStock ?? item.totalOnHand);
+                  const physicalLots = item.lots.filter(lot => lot.lotNumber !== "SYSTEM-UNALLOCATED");
+                  const lotsExpanded = expandedProductIds.has(item.productId);
+                  return (
+                    <article key={item.productId}>
+                      <button
+                        type="button"
+                        className="stock-row-summary"
+                        aria-controls={`stock-lots-${item.productId}`}
+                        aria-expanded={lotsExpanded}
+                        onClick={() => setExpandedProductIds(current => {
+                          const next = new Set(current);
+                          if (next.has(item.productId)) next.delete(item.productId);
+                          else next.add(item.productId);
+                          return next;
+                        })}
+                      >
+                        <span className="stock-row-product">
+                          <span className="stock-product-icon" aria-hidden="true">◇</span>
+                          <span><b>{item.name}</b><small>{item.code} · {item.unit}</small></span>
+                        </span>
+                        <span className={`class-pill ${item.productClass.toLowerCase()}`}>
+                          {item.productClass === "MEDICINE" ? "ยา" : item.productClass === "MEDICAL_SUPPLY" ? "เวชภัณฑ์" : "ทั่วไป"}
+                        </span>
+                        <span className="stock-row-balance">
+                          <span className="sr-only">พร้อมเบิก </span><strong>{qty(usable)}</strong><small> / <span className="sr-only">ยอดรวม </span>{qty(item.totalOnHand)} {item.unit}</small>
+                        </span>
+                        <span className="stock-row-end">
+                          <span className="stock-status-dots">
+                            <span className="sr-only">{activeStatuses.map(status => stockStatusLabels[status]).join(", ") || "ปกติ"}</span>
+                            {activeStatuses.map(status => <span className={`stock-status-dot ${status}`} key={status} title={stockStatusLabels[status]} aria-hidden="true" />)}
+                          </span>
+                          <span className="stock-row-lots">{physicalLots.length} Lot <span className="stock-row-chevron" aria-hidden="true">⌄</span></span>
+                        </span>
+                      </button>
+                      <div className="stock-row-details" id={`stock-lots-${item.productId}`} hidden={!lotsExpanded}>
+                        {lotsExpanded && (
+                          <div className="stock-row-details-summary">
+                            <div className="stock-list-tags">
+                              {activeStatuses.map(status => <span key={status} className={`stock-list-tag ${status}`}>{stockStatusLabels[status]}</span>)}
+                            </div>
+                            <small>
+                              ขั้นต่ำ {qty(item.minStock)}{Number(item.shortage) > 0 ? ` · ขาด ${qty(item.shortage)}` : ""}
+                              {Number(item.expiredStock) > 0 && item.expiredStock && ` · หมดอายุ ${qty(item.expiredStock)} ${item.unit}`}
+                              {item.systemLotBalance && Number(item.systemLotBalance) !== 0 && ` · Lot ระบบ ${qty(item.systemLotBalance)} ${item.unit}`}
+                              {Number(item.unallocatedOnHand) !== 0 && ` · ไม่ได้จัดสรร Lot ${qty(item.unallocatedOnHand)} ${item.unit}`}
+                            </small>
+                          </div>
+                        )}
+                        {lotsExpanded && (physicalLots.length > 0 ? (
+                          <div className="stock-lot-panel">
+                            <h4>รายละเอียดสต็อกแยกตาม Lot <small>({physicalLots.length} รายการ)</small></h4>
+                            <table aria-label={`รายการ Lot ของ ${item.name}`}>
+                              <thead><tr>
+                                <th scope="col">เลข Lot</th><th scope="col">วันหมดอายุ</th><th scope="col">ยอดคงเหลือ</th>
+                                <th scope="col">สถานะ</th><th scope="col">จัดการ</th>
+                              </tr></thead>
+                              <tbody>{physicalLots.map(lot => (
+                                <StockLotRow
+                                  key={lot.id}
+                                  lot={lot}
+                                  unit={item.unit}
+                                  highlighted={lot.id === focusedLotId}
+                                  now={stockNow}
+                                  expiryStatus={lotExpiryStatus(lot, stockNow)}
+                                  onRemove={permissions.includes("CATALOG_UPDATE") ? () => openExpiredRemoval(item, lot) : undefined}
+                                />
+                              ))}</tbody>
+                            </table>
+                          </div>
+                        ) : <p className="stock-row-empty">ยังไม่มี Lot</p>)}
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        )}
 
         {tab === "ADJUST" && <div className="adjustment-layout">
           <form className="panel adjustment-form" onSubmit={submitAdjustment}>
@@ -334,14 +582,50 @@ export default function InventoryWorkspace() {
         {tab === "HISTORY" && <section className="panel inventory-history"><header><div><p className="eyebrow">RECEIPT HISTORY</p><h3>ประวัติเอกสารรับเข้า</h3></div><span>{receipts.length} เอกสารล่าสุด</span></header>{loading ? <Empty text="กำลังโหลดประวัติ…" /> : !receipts.length ? <Empty text="ยังไม่มีเอกสารรับเข้า" /> : <div>{receipts.map(receipt => <article key={receipt.id}><div className="receipt-identity"><span>RCV</span><div><b>{receipt.receiptNo}</b><small>{date(receipt.receivedAt)} · {receipt.sourceName || "ไม่ระบุที่มา"}</small></div></div><div><small>เอกสารอ้างอิง</small><b>{receipt.externalDocumentNo || "—"}</b></div><div><small>จำนวน</small><b>{receipt.lines.length} รายการ / {qty(receipt.lines.reduce((sum, line) => sum + Number(line.quantity), 0))} หน่วย</b></div><div><small>มูลค่า</small><b>{money(receipt.totalCost)}</b></div><span className={`receipt-status ${receipt.status.toLowerCase()}`}>{receipt.status === "POSTED" ? "รับเข้าแล้ว" : "กลับรายการแล้ว"}</span>{receipt.status === "POSTED" ? <button disabled={saving} onClick={() => void reverse(receipt)}>กลับรายการ</button> : <small className="reversal-note">{receipt.reversalReason}</small>}</article>)}</div>}</section>}
       </div>
     </section>
+    <dialog ref={removalDialog} className="expired-removal-dialog" aria-labelledby="expired-removal-title"
+      onCancel={event => { if (saving) event.preventDefault(); }}
+      onClose={() => setRemoval(null)}>
+      {removal && (
+        <form onSubmit={submitExpiredRemoval}>
+          <header>
+            <h2 id="expired-removal-title">นำสินค้าออกจากคลัง</h2>
+            <p>{removal.product.name} · Lot {removal.lot.lotNumber}</p>
+            <small>หมดอายุ {date(removal.lot.expiresAt)} · คงเหลือ {qty(removal.lot.onHand)} {removal.product.unit}</small>
+          </header>
+          <label>จำนวนนำออก <input type="number" min="0.001" max={removal.lot.onHand} step="0.001" value={removal.quantity} onChange={event => setRemoval({ ...removal, quantity: event.target.value })} disabled={saving} required /></label>
+          <label>เหตุผล <textarea value={removal.reason} onChange={event => setRemoval({ ...removal, reason: event.target.value })} maxLength={500} disabled={saving} required /></label>
+          {removalError && <p role="alert">{removalError}</p>}
+          <footer>
+            <button type="button" className="ghost-button" disabled={saving} onClick={() => removalDialog.current?.close()}>ยกเลิก</button>
+            <button type="submit" className="primary-button" disabled={saving || !removal.reason.trim()}>{saving ? "กำลังบันทึก…" : "ยืนยันนำออก"}</button>
+          </footer>
+        </form>
+      )}
+    </dialog>
   </main>;
 }
 
-function LotDiscountEditor({lot,unit,token,saving,setSaving,onNotice,onSaved}:{lot:Lot;unit:string;token:string;saving:boolean;setSaving:(value:boolean)=>void;onNotice:(value:{kind:"success"|"error";text:string}|null)=>void;onSaved:()=>void}) {
-  const [type,setType]=useState<Lot["discountType"]>(lot.discountType??"NONE");
-  const [value,setValue]=useState(String(lot.discountValue??"0"));
-  async function save(event:FormEvent){event.preventDefault();setSaving(true);onNotice(null);try{await apiRequest(`/inventory/lots/${lot.id}/discount`,{method:"PATCH",token,body:JSON.stringify({discountType:type,discountValue:type==="NONE"?0:Number(value)})});onNotice({kind:"success",text:`อัปเดตส่วนลด ${lot.lotNumber} แล้ว`});onSaved();}catch(error){onNotice({kind:"error",text:errorText(error)});}finally{setSaving(false);}}
-  return <form className="lot-discount" onSubmit={save}><div><b>{lot.lotNumber}</b><small>{qty(lot.onHand)} {unit} · หมดอายุ {date(lot.expiresAt)}</small></div><select aria-label={`ประเภทส่วนลด ${lot.lotNumber}`} value={type} onChange={event=>setType(event.target.value as Lot["discountType"])}><option value="NONE">ไม่ลด</option><option value="PERCENT">ลด %</option><option value="AMOUNT">ลด ฿</option></select><input aria-label={`ค่าส่วนลด ${lot.lotNumber}`} type="number" min="0" step="0.01" disabled={type==="NONE"} value={value} onChange={event=>setValue(event.target.value)}/><button disabled={saving}>บันทึก</button></form>;
+function StockLotRow({ lot, unit, highlighted, now, expiryStatus, onRemove }: { lot: Lot; unit: string; highlighted: boolean; now: number; expiryStatus: ReturnType<typeof lotExpiryStatus>; onRemove?: () => void }) {
+  const balance = Number(lot.onHand);
+  const status = balance <= 0 ? "ไม่มียอดคงเหลือ" : expiryStatus === "expired" ? "หมดอายุแล้ว" : expiryStatus === "expiring" ? "ใกล้หมดอายุ ≤ 7 วัน" : "พร้อมเบิก";
+  const tone = expiryStatus === "expired" ? "expired" : expiryStatus === "expiring" ? "expiring" : balance <= 0 ? "neutral" : "available";
+  const expiryDistance = lot.expiresAt && balance > 0 ? new Date(lot.expiresAt).getTime() - now : null;
+  const daysToExpiry = expiryDistance === null ? null : Math.ceil(expiryDistance / 86_400_000);
+  const expiryNote = daysToExpiry === null ? null
+    : expiryStatus !== "expired" ? `เหลือ ${daysToExpiry} วัน`
+      : daysToExpiry === 0 ? "หมดอายุไม่ถึง 1 วัน" : `หมดอายุแล้ว ${-daysToExpiry} วัน`;
+
+  return (
+    <tr className={highlighted ? "stock-notification-lot-focus" : undefined}>
+      <th scope="row">{lot.lotNumber}{highlighted && <small>จากแจ้งเตือน</small>}</th>
+      <td>{date(lot.expiresAt)}{expiryNote && <small>{expiryNote}</small>}</td>
+      <td>{qty(lot.onHand)} {unit}</td>
+      <td><span className={`stock-list-tag ${tone}`}>{status}</span></td>
+      <td>{expiryStatus === "expired" && onRemove ? (
+        <button type="button" className="ghost-button stock-lot-remove" onClick={onRemove} aria-label={`นำออกจากคลัง Lot ${lot.lotNumber}`}>นำออกจากคลัง</button>
+      ) : "—"}</td>
+    </tr>
+  );
 }
 
 function Empty({ text }: { text: string }) { return <div className="inventory-empty"><span>▦</span><p>{text}</p></div>; }
