@@ -1,2 +1,5 @@
-import ClinicModulePage from "@/components/clinic-module-page";
-export default function DashboardPage() { return <ClinicModulePage module="dashboard" />; }
+import ClinicDashboard from "@/components/dashboard/clinic-dashboard";
+
+export default function DashboardPage() {
+  return <ClinicDashboard />;
+}

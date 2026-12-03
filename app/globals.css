@@ -40,6 +40,7 @@ input:focus,select:focus{border-color:#5c9af1;box-shadow:0 0 0 4px rgba(23,105,2
 .tenant-host-badge span{width:8px;height:8px;border-radius:50%;background:#27ba87;}
 .connection-hint span,.online-dot{width:8px;height:8px;border-radius:50%;background:#27ba87;box-shadow:0 0 0 4px rgba(39,186,135,0.12);}
 .login-flow-menu{display:grid;grid-template-columns:1fr 1fr;gap:4px;margin-bottom:30px;padding:4px;border-radius:12px;background:#edf2f8;}
+.clinic-flow-menu{grid-template-columns:repeat(3,minmax(0,1fr));}
 .login-flow-menu a,.login-flow-menu span{padding:10px 12px;border-radius:9px;color:#71809a;text-align:center;text-decoration:none;font-size:12px;font-weight:750;}
 .login-flow-menu .active{color:#155abb;background:#fff;box-shadow:0 3px 10px rgba(35,56,91,0.08);}
 .activation-shortcut{display:grid;grid-template-columns:38px 1fr auto;align-items:center;gap:12px;margin-top:18px;padding:13px;border:1px solid #dbe8f8;border-radius:12px;color:inherit;background:#f4f8fd;text-decoration:none;}

@@ -283,15 +283,16 @@ function shiftDate(value: string, days: number) {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
 }
 
-export default function QueueBoard() {
+export default function QueueBoard({ initialDate, initialSearch = "", initialTreatment }: { initialDate?: string; initialSearch?: string; initialTreatment?: string }) {
   const [token, setToken] = useState("");
   const [profile, setProfile] = useState<{ name: string; clinicCode: string } | null>(null);
-  const [date, setDate] = useState(localDate());
+  const [date, setDate] = useState(() => initialDate ?? localDate());
   const [doctorId, setDoctorId] = useState("");
-  const [search, setSearch] = useState("");
+  const [search, setSearch] = useState(initialSearch);
   const [appliedSearch, setAppliedSearch] = useState("");
   const searchInputRef = useRef<HTMLInputElement>(null);
   const boardRequest = useRef(0);
+  const initialTreatmentOpened = useRef(false);
   const searchTerm = search.trim();
   const [board, setBoard] = useState<BoardData>(blankBoard);
   const [doctors, setDoctors] = useState<Doctor[]>([]);
@@ -444,7 +445,7 @@ export default function QueueBoard() {
     finally { setBusy(""); }
   }
 
-  async function openTreatment(card: BoardCard) {
+  const openTreatment = useCallback(async (card: BoardCard) => {
     setTreatmentCard(card);
     try {
       const [result, products, addOnOptions, symptoms] = await Promise.all([
@@ -461,7 +462,20 @@ export default function QueueBoard() {
       setTreatmentCard(null);
       setNotice({ kind: "error", text: apiError(error) });
     }
-  }
+  }, [token]);
+
+  useEffect(() => {
+    if (!initialTreatment || !clinicalDoctorId || !token || loading || initialTreatmentOpened.current) return;
+    const card = board.columns.inProgress.find(item =>
+      item.appointmentId === initialTreatment && item.doctor.id === clinicalDoctorId && !item.treatmentRecorded,
+    );
+    if (!card) return;
+    const timer = window.setTimeout(() => {
+      initialTreatmentOpened.current = true;
+      void openTreatment(card);
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [initialTreatment, clinicalDoctorId, token, loading, board.columns.inProgress, openTreatment]);
 
   async function openTreatmentHistory(card: BoardCard) {
     setBusy(`${card.appointmentId}:HISTORY`);

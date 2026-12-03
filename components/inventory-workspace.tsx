@@ -4,9 +4,11 @@ import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "re
 import AppSidebar from "@/components/app-sidebar";
 import { ApiClientError, apiRequest } from "@/lib/api";
 import { createClientId } from "@/lib/client-id";
-import { STOCK_EXPIRING_WINDOW_MS, STOCK_NOTIFICATION_CHANGE_EVENT } from "@/lib/stock-notifications";
+import { STOCK_NOTIFICATION_CHANGE_EVENT } from "@/lib/stock-notifications";
 
-type ProductClass = "GENERAL" | "MEDICINE" | "MEDICAL_SUPPLY";
+import { getStockStatuses, loadStock, lotExpiryStatus, stockFilters, stockStatusLabels, type Lot, type Stock, type StockSummary } from "@/lib/inventory-balances";
+
+import type { ProductClass } from "@/lib/inventory-balances";
 type Product = {
   id: string;
   code: string;
@@ -20,30 +22,6 @@ type Product = {
     trackLot: boolean;
     trackExpiry: boolean;
   };
-};
-type Lot = { id: string; lotNumber: string; manufacturedAt?: string; expiresAt?: string; onHand: string };
-type Stock = {
-  productId: string;
-  code: string;
-  name: string;
-  unit: string;
-  productClass: ProductClass;
-  trackLot: boolean;
-  trackExpiry: boolean;
-  totalOnHand: string;
-  availableStock?: string;
-  expiredStock?: string;
-  minStock: string;
-  shortage: string;
-  unallocatedOnHand: string;
-  systemLotBalance?: string;
-  lots: Lot[];
-};
-type StockSummary = {
-  availableStock: string;
-  totalOnHand: string;
-  expiredStock: string;
-  counts: { total: number; lowStock: number; outOfStock: number; expiring: number; expired: number };
 };
 type ReceiptLine = { id: string; quantity: string; unitCost: string };
 type Receipt = {
@@ -103,52 +81,6 @@ const qty = (value: string | number) => new Intl.NumberFormat("th-TH", { maximum
 const summaryQty = new Intl.NumberFormat("th-TH", { minimumFractionDigits: 3, maximumFractionDigits: 3 });
 const date = (value?: string) => value ? new Intl.DateTimeFormat("th-TH", { dateStyle: "medium" }).format(new Date(value)) : "—";
 const errorText = (error: unknown) => { const value = error as ApiClientError; return value.code ? `${value.code}: ${value.message}` : value.message || "เกิดข้อผิดพลาด"; };
-
-const stockStatusLabels = {
-  low: "สินค้าใกล้หมด",
-  empty: "สินค้าหมด",
-  expiring: "มี Lot ใกล้หมดอายุ",
-  expired: "มี Lot หมดอายุ",
-} as const;
-
-type StockStatus = keyof typeof stockStatusLabels;
-const stockStatuses = Object.keys(stockStatusLabels) as StockStatus[];
-const stockFilters = ["all", ...stockStatuses] as const;
-
-function lotExpiryStatus(lot: Lot, now: number) {
-  if (!lot.expiresAt || Number(lot.onHand) <= 0 || lot.lotNumber === "SYSTEM-UNALLOCATED") return null;
-  const expiresAt = new Date(lot.expiresAt).getTime();
-  if (expiresAt <= now) return "expired";
-  if (expiresAt <= now + STOCK_EXPIRING_WINDOW_MS) return "expiring";
-  return null;
-}
-
-function getStockStatuses(item: Stock, now: number): StockStatus[] {
-  const available = Number(item.availableStock ?? item.totalOnHand);
-  const minimum = Number(item.minStock);
-  const expiryStatuses = new Set(item.lots.map(lot => lotExpiryStatus(lot, now)));
-  const matches = {
-    low: available > 0 && minimum > 0 && available <= minimum,
-    empty: available <= 0,
-    expiring: expiryStatuses.has("expiring"),
-    expired: Number(item.expiredStock ?? 0) > 0 || expiryStatuses.has("expired"),
-  };
-  return stockStatuses.filter(status => matches[status]);
-}
-
-async function loadStock(token: string, productId?: string) {
-  const params = new URLSearchParams({ includeZero: "true", limit: "100", sortBy: "name", sortOrder: "asc" });
-  if (productId) params.set("productId", productId);
-  const firstPage = await apiRequest<Stock[]>(`/inventory/stock?${params}`, { token });
-  const items = [...firstPage.data];
-  const totalPages = firstPage.meta?.totalPages ?? 1;
-  for (let page = 2; page <= totalPages; page += 1) {
-    params.set("page", String(page));
-    const result = await apiRequest<Stock[]>(`/inventory/stock?${params}`, { token });
-    items.push(...result.data);
-  }
-  return items;
-}
 
 export default function InventoryWorkspace({ focusedProductId, focusedLotId, initialStock }: { focusedProductId?: string; focusedLotId?: string; initialStock?: boolean }) {
   const [token, setToken] = useState("");
